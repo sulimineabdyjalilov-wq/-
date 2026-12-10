@@ -22,8 +22,8 @@
    (в Windows при установке отметьте галочку **«Add Python to PATH»**).
 2. Скачайте папку `budget_app`.
 3. Запустите программу:
-   - **Windows:** дважды щёлкните `budget.py`
-     или в командной строке выполните `python budget.py`;
+   - **Windows:** дважды щёлкните `run_windows.bat`
+     (или в командной строке выполните `python budget.py`);
    - **macOS / Linux:** `python3 budget.py`.
 
 Больше ничего ставить не нужно: используются только стандартные модули Python
