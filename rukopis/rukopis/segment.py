@@ -173,16 +173,101 @@ def _core_zone(band: np.ndarray, y_off: int, med_h: float):
     return y_off + bot + 1, float(xh)
 
 
-def auto_label(seg: PageSegmentation, text: str) -> str:
-    """Подписывает кусочки по порядку символами текста (без пробелов).
+def _split_word(widths, n):
+    """Делит n букв слова между кусочками с ширинами widths (по порядку).
 
-    Возвращает сообщение о результате.
+    Возвращает число букв на каждый кусочек (0 — обрывок буквы, без подписи),
+    так чтобы ширина кусочка была пропорциональна числу букв.
     """
+    m = len(widths)
+    if m == n:
+        return [1] * m
+    a = sum(widths) / max(n, 1)
+    INF = float("inf")
+    # dp[j][k] — лучшая стоимость для первых j кусочков и k букв
+    dp = [[INF] * (n + 1) for _ in range(m + 1)]
+    back = [[0] * (n + 1) for _ in range(m + 1)]
+    dp[0][0] = 0.0
+    for j in range(1, m + 1):
+        w = widths[j - 1]
+        for k in range(n + 1):
+            for c in range(0, min(k, 6) + 1):
+                prev = dp[j - 1][k - c]
+                if prev == INF:
+                    continue
+                cost = (w - c * a) ** 2 + (a * a * 0.6 if c == 0 else 0)
+                if prev + cost < dp[j][k]:
+                    dp[j][k] = prev + cost
+                    back[j][k] = c
+    if dp[m][n] == INF:
+        return None
+    out, k = [], n
+    for j in range(m, 0, -1):
+        c = back[j][k]
+        out.append(c)
+        k -= c
+    return out[::-1]
+
+
+def _label_line(seg, idxs, line_text):
+    """Подписывает кусочки одной строки. True — если число слов совпало."""
+    words = line_text.split()
+    for i in idxs:
+        seg.pieces[i].label = ""
+    if not idxs or not words:
+        return not idxs and not words
+    ps = [seg.pieces[i] for i in idxs]
+    if len(ps) >= len(words):
+        gaps = [(ps[j + 1].x0 - ps[j].x1, j) for j in range(len(ps) - 1)]
+        cuts = sorted(j for _, j in sorted(gaps, reverse=True)[:len(words) - 1])
+        groups, start = [], 0
+        for c in cuts:
+            groups.append(list(range(start, c + 1)))
+            start = c + 1
+        groups.append(list(range(start, len(ps))))
+        ok = True
+        for g, word in zip(groups, words):
+            counts = _split_word([max(1, ps[j].x1 - ps[j].x0) for j in g], len(word))
+            if counts is None:
+                ok = False
+                continue
+            pos = 0
+            for j, c in zip(g, counts):
+                seg.pieces[idxs[j]].label = word[pos:pos + c]
+                pos += c
+        return ok
+    chars = [c for c in line_text if not c.isspace()]
+    for i, ch in zip(idxs, chars):
+        seg.pieces[i].label = ch
+    return False
+
+
+def auto_label(seg: PageSegmentation, text: str) -> str:
+    """Подписывает кусочки по тексту страницы.
+
+    Если непустых строк текста столько же, сколько строк на фото, —
+    подписывает построчно: строку делит на слова по промежуткам, а буквы
+    слова распределяет по ширине кусочков (слипшиеся буквы получают слог,
+    например «ня»). Возвращает сообщение о результате.
+    """
+    text_lines = [t for t in text.splitlines() if t.strip()]
+    by_line = {}
+    for i, p in enumerate(seg.pieces):
+        by_line.setdefault(p.line, []).append(i)
+    for v in by_line.values():
+        v.sort(key=lambda i: seg.pieces[i].x0)
+    if text_lines and len(text_lines) == len(seg.lines):
+        bad = [li + 1 for li, t in enumerate(text_lines)
+               if not _label_line(seg, by_line.get(li, []), t)]
+        if bad:
+            return (f"Подписано построчно. Проверьте строки {', '.join(map(str, bad))}: "
+                    f"там не совпало число слов.")
+        return (f"Подписано построчно ({len(seg.lines)} строк). Слипшиеся буквы подписаны "
+                f"слогами — проверьте подписи и сохраните.")
     chars = [c for c in text if not c.isspace()]
     order = sorted(range(len(seg.pieces)), key=lambda i: (seg.pieces[i].line, seg.pieces[i].x0))
     for i, ch in zip(order, chars):
         seg.pieces[i].label = ch
-    if len(chars) != len(order):
-        return (f"Внимание: кусочков {len(order)}, а букв {len(chars)}. "
-                f"Проверьте подписи — где буквы слитные, выделите кусок и впишите слог.")
-    return f"Подписано {len(order)} кусочков."
+    msg = (f"Строк в тексте {len(text_lines)}, на фото {len(seg.lines)} — подписано подряд. "
+           f"Разбейте текст по строкам как на фото, чтобы подписать точнее.")
+    return msg if len(chars) != len(order) else f"Подписано {len(order)} кусочков."

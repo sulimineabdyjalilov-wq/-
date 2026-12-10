@@ -4,3 +4,4 @@ Pillow>=10.0
 pypdf>=4.0
 python-docx>=1.1
 # необязательно: сканы в PDF (шаблон/тетрадь) — pymupdf
+anthropic>=2.0       # распознавание рукописи (Claude API)

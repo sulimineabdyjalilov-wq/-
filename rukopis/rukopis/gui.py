@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import traceback
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, colorchooser
@@ -20,6 +21,7 @@ from .segment import segment_page, auto_label, Piece
 from .template import CHARSETS, DEFAULT_SETS, generate_template, import_template_scan
 from .textio import read_text
 from .vectorize import page_to_svg as vectorize_page
+from . import ocr
 
 if getattr(sys, "frozen", False):          # собранный .exe
     APP_DIR = os.path.dirname(sys.executable)
@@ -76,11 +78,14 @@ class App(tk.Tk):
 
         nb = ttk.Notebook(self)
         nb.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+        self.nb = nb
         self.tab_vec = VectorizeTab(nb, self)
+        self.tab_ocr = RecognizeTab(nb, self)
         self.tab_hand = HandwritingTab(nb, self)
         self.tab_render = RenderTab(nb, self)
         nb.add(self.tab_hand, text="  1. Мой почерк  ")
         nb.add(self.tab_render, text="  2. Текст → Тетрадь (SVG)  ")
+        nb.add(self.tab_ocr, text="  Распознать тетрадь  ")
         nb.add(self.tab_vec, text="  Тетрадь → SVG  ")
         self.update_status()
         self.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -111,6 +116,36 @@ class App(tk.Tk):
         traceback.print_exception(exc, val, tb)
         self.config(cursor="")
         messagebox.showerror("Ошибка", str(val))
+
+    def api_key(self):
+        """Ключ из поля программы; пусто — SDK возьмёт ANTHROPIC_API_KEY или `ant auth login`."""
+        return self.tab_ocr.key.get().strip() or None
+
+    def run_async(self, work, done, label="Работаю…"):
+        """Долгая операция в фоне, чтобы окно не зависало. done(result, error)."""
+        box = {}
+
+        def target():
+            try:
+                box["r"] = work()
+            except Exception as e:  # noqa: BLE001 — показываем пользователю
+                box["e"] = e
+
+        t = threading.Thread(target=target, daemon=True)
+        t.start()
+        old = self.status.get()
+        self.status.set(label)
+        self.config(cursor="watch")
+
+        def poll():
+            if t.is_alive():
+                self.after(150, poll)
+                return
+            self.config(cursor="")
+            self.status.set(old)
+            done(box.get("r"), box.get("e"))
+
+        poll()
 
     def busy(self, on=True):
         self.config(cursor="watch" if on else "")
@@ -396,6 +431,7 @@ class Labeler(tk.Toplevel):
         ttk.Label(side, text="Текст этой страницы (для авто-подписи):", wraplength=260).pack(anchor="w")
         self.text = tk.Text(side, height=14, width=34, wrap="word", font=("Segoe UI", 10))
         self.text.pack(fill="both", expand=True)
+        ttk.Button(side, text="Распознать текст (ИИ Claude)", command=self.recognize).pack(fill="x", pady=(4, 0))
         ttk.Button(side, text="Подписать по тексту", command=self.autolabel).pack(fill="x", pady=4)
         self.info = ttk.Label(side, text="", wraplength=260, justify="left")
         self.info.pack(anchor="w", pady=4)
@@ -511,6 +547,24 @@ class Labeler(tk.Toplevel):
         self.label_var.set(self.seg.pieces[nxt].label if nxt is not None else "")
         self.redraw()
         self.entry.select_range(0, "end")
+
+    def recognize(self):
+        crops = ocr.crop_lines(self.seg)
+        if not crops:
+            messagebox.showinfo("Распознавание", "На странице не найдено строк.", parent=self)
+            return
+        key = self.app.api_key()
+
+        def done(lines, err):
+            if err:
+                messagebox.showerror("Распознавание", str(err), parent=self)
+                return
+            self.text.delete("1.0", "end")
+            self.text.insert("1.0", "\n".join(lines))
+            self.autolabel()
+
+        self.info.config(text=f"Распознаю {len(crops)} строк…")
+        self.app.run_async(lambda: ocr.recognize_lines(crops, key), done, "Распознаю строки…")
 
     def autolabel(self):
         msg = auto_label(self.seg, self.text.get("1.0", "end"))
@@ -842,6 +896,152 @@ class VectorizeTab(ttk.Frame):
             self.app.busy(False)
         messagebox.showinfo("Готово", f"Создано SVG: {n}\n{out}")
         open_folder(out)
+
+
+# =====================================================================
+class RecognizeTab(ttk.Frame):
+    """Фото тетради -> текст (ИИ Claude) -> правка -> переписать своим почерком."""
+
+    def __init__(self, master, app: App):
+        super().__init__(master, padding=8)
+        self.app = app
+        left = ttk.Frame(self)
+        left.pack(side="left", fill="y")
+        ttk.Label(left, text="Страницы тетради (по порядку):", style="Head.TLabel").pack(anchor="w")
+        self.files = tk.Listbox(left, width=46, height=10, selectmode="extended")
+        self.files.pack(fill="x", pady=4)
+        bb = ttk.Frame(left)
+        bb.pack(fill="x")
+        ttk.Button(bb, text="Добавить…", command=self.add).pack(side="left")
+        ttk.Button(bb, text="Убрать", command=self.remove).pack(side="left", padx=4)
+        ttk.Button(bb, text="▲", width=3, command=lambda: self.move(-1)).pack(side="left")
+        ttk.Button(bb, text="▼", width=3, command=lambda: self.move(1)).pack(side="left", padx=2)
+
+        acc = ttk.LabelFrame(left, text=" Доступ к ИИ (Claude API) ", padding=6)
+        acc.pack(fill="x", pady=8)
+        ttk.Label(acc, text="Ключ API (можно оставить пустым, если задан\n"
+                            "ANTHROPIC_API_KEY или выполнен `ant auth login`):",
+                  justify="left").pack(anchor="w")
+        self.key = tk.StringVar(value=app.cfg.get("api_key", ""))
+        ttk.Entry(acc, textvariable=self.key, show="•", width=44).pack(fill="x", pady=2)
+        self.remember = tk.BooleanVar(value=bool(app.cfg.get("api_key")))
+        ttk.Checkbutton(acc, text="Запомнить ключ на этом компьютере", variable=self.remember,
+                        command=self.store_key).pack(anchor="w")
+        ttk.Label(acc, foreground="#555", wraplength=330, justify="left", text=(
+            "Фото страниц отправляются в Anthropic для распознавания. "
+            "Запросы платные (по тарифам Claude API).")).pack(anchor="w", pady=(4, 0))
+
+        ttk.Button(left, text="Распознать текст", style="Big.TButton",
+                   command=self.run).pack(fill="x", pady=(4, 2))
+        self.progress = ttk.Label(left, text="", foreground="#2a6", wraplength=330)
+        self.progress.pack(anchor="w")
+
+        right = ttk.Frame(self)
+        right.pack(side="left", fill="both", expand=True, padx=(10, 0))
+        ttk.Label(right, text="Распознанный текст (можно править):", style="Head.TLabel").pack(anchor="w")
+        self.text = tk.Text(right, wrap="word", font=("Segoe UI", 11), undo=True)
+        self.text.pack(fill="both", expand=True, pady=4)
+        rb = ttk.Frame(right)
+        rb.pack(fill="x")
+        ttk.Button(rb, text="Переписать моим почерком →", style="Big.TButton",
+                   command=self.to_render).pack(side="left")
+        ttk.Button(rb, text="Сохранить текст…", command=self.save).pack(side="left", padx=6)
+        ttk.Label(right, foreground="#555", wraplength=640, justify="left", text=(
+            "[?] — слово, которое ИИ не смог разобрать. Перед переписыванием "
+            "проверьте текст: распознавание почерка не бывает идеальным.")).pack(anchor="w", pady=4)
+
+    def store_key(self):
+        if self.remember.get() and self.key.get().strip():
+            self.app.cfg["api_key"] = self.key.get().strip()
+        else:
+            self.app.cfg.pop("api_key", None)
+        self.app.save_cfg()
+
+    def add(self):
+        for f in filedialog.askopenfilenames(title="Фото страниц тетради", filetypes=IMG_TYPES):
+            self.files.insert("end", f)
+
+    def remove(self):
+        for i in reversed(self.files.curselection()):
+            self.files.delete(i)
+
+    def move(self, d):
+        sel = self.files.curselection()
+        if len(sel) != 1:
+            return
+        i, j = sel[0], sel[0] + d
+        if 0 <= j < self.files.size():
+            v = self.files.get(i)
+            self.files.delete(i)
+            self.files.insert(j, v)
+            self.files.selection_set(j)
+
+    def run(self):
+        files = list(self.files.get(0, "end"))
+        if not files:
+            messagebox.showinfo("Распознавание", "Добавьте фото страниц.")
+            return
+        if self.remember.get():
+            self.store_key()
+        key = self.app.api_key()
+        self.text.delete("1.0", "end")
+
+        self._prog = "Распознаю…"
+        self._running = True
+
+        def work():
+            parts = []
+            for fi, f in enumerate(files, 1):
+                pages = load_pages(f)
+                for pi, img in enumerate(pages, 1):
+                    self._prog = f"Распознаю: файл {fi}/{len(files)}, стр. {pi}/{len(pages)}…"
+                    parts.append(ocr.recognize_page(img, key))
+            return parts
+
+        def tick():  # фоновый поток только пишет строку, окно обновляем отсюда
+            if self._running:
+                self.progress.config(text=self._prog)
+                self.after(200, tick)
+
+        tick()
+
+        def done(parts, err):
+            self._running = False
+            if parts:
+                self.text.insert("1.0", "\n\n".join(parts))
+            if err:
+                self.progress.config(text="")
+                messagebox.showerror("Распознавание", str(err))
+            else:
+                self.progress.config(text=f"Готово: страниц {len(parts)}.")
+
+        self.app.run_async(work, done, "Распознаю тетрадь…")
+
+    def to_render(self):
+        t = self.text.get("1.0", "end-1c").strip()
+        if not t:
+            return
+        rt = self.app.tab_render
+        rt.text.delete("1.0", "end")
+        rt.text.insert("1.0", t)
+        self.app.nb.select(rt)
+        rt.preview()
+
+    def save(self):
+        f = filedialog.asksaveasfilename(title="Сохранить текст", defaultextension=".txt",
+                                         filetypes=[("Текст", "*.txt"), ("Word", "*.docx")])
+        if not f:
+            return
+        t = self.text.get("1.0", "end-1c")
+        if f.lower().endswith(".docx"):
+            import docx
+            d = docx.Document()
+            for line in t.split("\n"):
+                d.add_paragraph(line)
+            d.save(f)
+        else:
+            with open(f, "w", encoding="utf-8") as fh:
+                fh.write(t)
 
 
 def main():
