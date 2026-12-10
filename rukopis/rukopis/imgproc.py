@@ -28,9 +28,12 @@ def load_pages(path: str) -> list[np.ndarray]:
     """Картинка или PDF (если установлен PyMuPDF) -> список страниц BGR."""
     if path.lower().endswith(".pdf"):
         try:
-            import fitz  # PyMuPDF
-        except ImportError as e:
-            raise RuntimeError(
+            import pymupdf as fitz
+        except ImportError:
+            try:
+                import fitz  # старое имя PyMuPDF
+            except ImportError as e:
+                raise RuntimeError(
                 "Для PDF-сканов установите PyMuPDF: pip install pymupdf\n"
                 "или сохраните страницы как JPG/PNG.") from e
         pages = []
@@ -82,11 +85,26 @@ def ink_mask(img: np.ndarray, sensitivity: float = 0.5, remove_lines: bool = Fal
         gray = img
     norm = normalize_background(gray)
     otsu, _ = cv2.threshold(norm, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    t = float(np.clip(otsu, 120, 215)) + (sensitivity - 0.5) * 60
+    # Otsu на тетради часто делит «бумага | клетка+чернила» (клетки много, чернил мало).
+    # Поэтому порог не выше середины между сердцевиной штрихов и бумагой.
+    dark = norm[norm < otsu]
+    if dark.size > 50:
+        core = float(np.percentile(dark, 8))
+        otsu = min(otsu, core + 0.55 * (250 - core))
+    t = float(np.clip(otsu, 110, 215)) + (sensitivity - 0.5) * 60
     mask = (norm < t).astype(np.uint8) * 255
 
     if remove_lines:
-        mask = _remove_ruling(mask)
+        cleaned = _remove_ruling(mask)
+        # длинные линии, тёмные как сами чернила (подчёркивание, зачёркивание
+        # ручкой), возвращаем — убираем только светлую клетку/линейку
+        removed = (mask > 0) & (cleaned == 0)
+        if removed.any():
+            ink_px = norm[cleaned > 0]
+            core = float(np.percentile(ink_px, 25)) if ink_px.size else 80.0
+            keep = removed & (cv2.GaussianBlur(norm, (5, 5), 0) < core + 0.35 * (250 - core))
+            cleaned[keep] = 255
+        mask = cleaned
 
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
     return remove_specks(mask, min_area)

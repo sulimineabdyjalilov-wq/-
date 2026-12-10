@@ -14,13 +14,12 @@ import numpy as np
 from PIL import Image, ImageTk, ImageDraw
 
 from . import __version__
-from .imgproc import ink_mask, load_pages, fill_polys
+from .imgproc import load_pages, fill_polys
 from .profile import Profile
 from .render import Renderer, Settings, page_to_svg, page_to_image
 from .segment import segment_page, auto_label, Piece
 from .template import CHARSETS, DEFAULT_SETS, generate_template, import_template_scan
 from .textio import read_text
-from .vectorize import page_to_svg as vectorize_page
 from . import ocr
 
 if getattr(sys, "frozen", False):          # собранный .exe
@@ -79,14 +78,14 @@ class App(tk.Tk):
         nb = ttk.Notebook(self)
         nb.pack(fill="both", expand=True, padx=6, pady=(0, 6))
         self.nb = nb
-        self.tab_vec = VectorizeTab(nb, self)
+        self.tab_copy = CopyTab(nb, self)
         self.tab_ocr = RecognizeTab(nb, self)
         self.tab_hand = HandwritingTab(nb, self)
         self.tab_render = RenderTab(nb, self)
+        nb.add(self.tab_copy, text="  Копия тетради → SVG  ")
         nb.add(self.tab_hand, text="  1. Мой почерк  ")
         nb.add(self.tab_render, text="  2. Текст → Тетрадь (SVG)  ")
         nb.add(self.tab_ocr, text="  Распознать тетрадь  ")
-        nb.add(self.tab_vec, text="  Тетрадь → SVG  ")
         self.update_status()
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.report_callback_exception = self._on_error
@@ -785,45 +784,154 @@ class RenderTab(ttk.Frame):
 
 
 # =====================================================================
-class VectorizeTab(ttk.Frame):
+class CopyTab(ttk.Frame):
+    """Тетрадь (10–20+ страниц: фото, сканы, PDF) -> SVG по чернилам, без распознавания."""
+
     def __init__(self, master, app: App):
         super().__init__(master, padding=8)
         self.app = app
+        self.items: list[tuple[str, int | None]] = []     # (файл, страница PDF)
         left = ttk.Frame(self)
         left.pack(side="left", fill="y")
-        ttk.Label(left, text="Фото или сканы страниц тетради:", style="Head.TLabel").pack(anchor="w")
-        self.files = tk.Listbox(left, width=50, height=12, selectmode="extended")
-        self.files.pack(fill="x", pady=4)
-        self.files.bind("<<ListboxSelect>>", lambda e: self.preview())
+        ttk.Label(left, text="Страницы тетради (по порядку):", style="Head.TLabel").pack(anchor="w")
+        lf = ttk.Frame(left)
+        lf.pack(fill="x", pady=4)
+        self.lst = tk.Listbox(lf, width=46, height=8, selectmode="extended")
+        sb = ttk.Scrollbar(lf, command=self.lst.yview)
+        self.lst.configure(yscrollcommand=sb.set)
+        self.lst.pack(side="left", fill="x", expand=True)
+        sb.pack(side="left", fill="y")
+        self.lst.bind("<<ListboxSelect>>", lambda e: self.preview())
         bb = ttk.Frame(left)
         bb.pack(fill="x")
-        ttk.Button(bb, text="Добавить…", command=self.add).pack(side="left")
-        ttk.Button(bb, text="Убрать", command=self.remove).pack(side="left", padx=4)
-        opt = ttk.LabelFrame(left, text=" Настройки ", padding=6)
-        opt.pack(fill="x", pady=8)
-        self.sens = tk.DoubleVar(value=0.5)
-        ttk.Label(opt, text="Чувствительность (светлые штрихи ↔ меньше мусора):").pack(anchor="w")
-        ttk.Scale(opt, from_=0, to=1, variable=self.sens, command=lambda e: None).pack(fill="x")
+        ttk.Button(bb, text="Файлы…", command=self.add_files).pack(side="left")
+        ttk.Button(bb, text="Папка…", command=self.add_folder).pack(side="left", padx=3)
+        ttk.Button(bb, text="Убрать", command=self.remove).pack(side="left")
+        ttk.Button(bb, text="▲", width=3, command=lambda: self.move(-1)).pack(side="left", padx=(6, 0))
+        ttk.Button(bb, text="▼", width=3, command=lambda: self.move(1)).pack(side="left")
+
+        opt = ttk.LabelFrame(left, text=" Как копировать ", padding=6)
+        opt.pack(fill="x", pady=6)
+        self.mode = tk.StringVar(value="exact")
+        ttk.Radiobutton(opt, text="Точная копия чернил (нажим, оттенки — как на фото)",
+                        value="exact", variable=self.mode, command=self.preview).pack(anchor="w")
+        ttk.Radiobutton(opt, text="Векторные контуры (чистые, для плоттера/Inkscape)",
+                        value="vector", variable=self.mode, command=self.preview).pack(anchor="w")
+        self.flatten = tk.BooleanVar(value=True)
+        ttk.Checkbutton(opt, text="Выпрямлять лист на фото (снято под углом)", variable=self.flatten,
+                        command=self.preview).pack(anchor="w")
         self.rm = tk.BooleanVar(value=True)
-        ttk.Checkbutton(opt, text="Убрать клетку / линейку / поля", variable=self.rm).pack(anchor="w")
-        self.color_mode = tk.StringVar(value="original")
-        ttk.Radiobutton(opt, text="Цвет чернил как на фото", value="original", variable=self.color_mode).pack(anchor="w")
+        ttk.Checkbutton(opt, text="Убрать клетку / линейку / поля", variable=self.rm,
+                        command=self.preview).pack(anchor="w")
         r = ttk.Frame(opt)
         r.pack(anchor="w")
-        ttk.Radiobutton(r, text="Один цвет:", value="fixed", variable=self.color_mode).pack(side="left")
+        self.color_mode = tk.StringVar(value="original")
+        ttk.Radiobutton(r, text="Цвета как на фото", value="original", variable=self.color_mode,
+                        command=self.preview).pack(side="left")
+        ttk.Radiobutton(r, text="Один цвет:", value="fixed", variable=self.color_mode,
+                        command=self.preview).pack(side="left", padx=(8, 0))
         self.color = tk.StringVar(value="#1b2a80")
         self.cbtn = tk.Button(r, text="  ", bg=self.color.get(), width=3, command=self.pick)
         self.cbtn.pack(side="left", padx=4)
-        self.bg = tk.BooleanVar(value=False)
-        ttk.Checkbutton(opt, text="Белый фон в SVG", variable=self.bg).pack(anchor="w")
-        ttk.Button(left, text="Обновить предпросмотр", command=self.preview).pack(fill="x")
-        ttk.Button(left, text="Преобразовать в SVG…", style="Big.TButton", command=self.run).pack(fill="x", pady=6)
-        ttk.Label(left, wraplength=360, foreground="#555", justify="left", text=(
-            "Каждая страница превращается в векторный SVG: только рукописный текст, "
-            "без клетки и теней. Его можно масштабировать без потери качества, "
-            "открывать в Inkscape/Illustrator/Figma.")).pack(anchor="w")
-        self.canvas = tk.Canvas(self, bg="#bbb", highlightthickness=0)
-        self.canvas.pack(side="left", fill="both", expand=True, padx=(10, 0))
+        r2 = ttk.Frame(opt)
+        r2.pack(anchor="w", pady=2)
+        ttk.Label(r2, text="Фон в SVG:").pack(side="left")
+        self.bg = tk.StringVar(value="нет (только чернила)")
+        ttk.Combobox(r2, textvariable=self.bg, state="readonly", width=22,
+                     values=["нет (только чернила)", "белый", "клетка как в оригинале"]).pack(side="left", padx=4)
+        r3 = ttk.Frame(opt)
+        r3.pack(anchor="w")
+        ttk.Label(r3, text="Чувствительность:").pack(side="left")
+        self.sens = tk.DoubleVar(value=0.5)
+        ttk.Scale(r3, from_=0, to=1, variable=self.sens, length=150).pack(side="left", padx=4)
+        ttk.Button(r3, text="↻", width=3, command=self.preview).pack(side="left")
+        r4 = ttk.Frame(opt)
+        r4.pack(anchor="w", pady=2)
+        ttk.Label(r4, text="Клетка, мм:").pack(side="left")
+        self.cell = tk.StringVar(value="5")
+        ttk.Spinbox(r4, textvariable=self.cell, from_=3, to=10, increment=0.5, width=5).pack(side="left", padx=4)
+        self.pdf = tk.BooleanVar(value=True)
+        ttk.Checkbutton(r4, text="ещё общий PDF", variable=self.pdf).pack(side="left", padx=8)
+
+        ttk.Button(left, text="Скопировать тетрадь в SVG…", style="Big.TButton",
+                   command=self.run).pack(fill="x", pady=(2, 4))
+        self.pbar = ttk.Progressbar(left, mode="determinate")
+        self.pbar.pack(fill="x")
+        self.plabel = ttk.Label(left, text="", foreground="#2a6", wraplength=360)
+        self.plabel.pack(anchor="w")
+        self.info = ttk.Label(left, text="", foreground="#555", wraplength=360, justify="left")
+        self.info.pack(anchor="w", pady=4)
+
+        right = ttk.Frame(self)
+        right.pack(side="left", fill="both", expand=True, padx=(10, 0))
+        ttk.Label(right, text="Слева — фото, справа — что попадёт в SVG", foreground="#555").pack(anchor="w")
+        self.canvas = tk.Canvas(right, bg="#bbb", highlightthickness=0)
+        self.canvas.pack(fill="both", expand=True)
+        self.canvas.bind("<Configure>", lambda e: self._show())
+        self._pair = None
+
+    # ------------------------------------------------------------ список
+    def options(self, preview=False):
+        from .copier import CopyOptions
+        bg = {"белый": "white", "клетка как в оригинале": "grid"}.get(self.bg.get(), "none")
+        try:
+            cell = float(self.cell.get().replace(",", "."))
+        except ValueError:
+            cell = 5.0
+        return CopyOptions(flatten=self.flatten.get(), remove_lines=self.rm.get(),
+                           sensitivity=self.sens.get(), mode=self.mode.get(),
+                           color_mode=self.color_mode.get(), fixed_color=self.color.get(),
+                           background=bg, cell_mm=cell, work_side=1600 if preview else 3000)
+
+    def _add(self, files):
+        from .copier import natural_key, _pdf_pages
+        for f in sorted(files, key=natural_key):
+            if f.lower().endswith(".pdf"):
+                try:
+                    n = _pdf_pages(f)
+                except Exception as e:
+                    messagebox.showerror("PDF", str(e))
+                    continue
+                for i in range(n):
+                    self.items.append((f, i))
+                    self.lst.insert("end", f"{os.path.basename(f)} — стр. {i + 1}")
+            else:
+                self.items.append((f, None))
+                self.lst.insert("end", os.path.basename(f))
+        self._renumber()
+        if self.items and not self.lst.curselection():
+            self.lst.selection_set(0)
+            self.preview()
+
+    def _renumber(self):
+        self.info.config(text=f"Страниц: {len(self.items)}")
+
+    def add_files(self):
+        self._add(filedialog.askopenfilenames(title="Фото, сканы или PDF тетради", filetypes=IMG_TYPES))
+
+    def add_folder(self):
+        from .copier import collect_files
+        d = filedialog.askdirectory(title="Папка с фото страниц")
+        if d:
+            self._add(collect_files([d]))
+
+    def remove(self):
+        for i in reversed(self.lst.curselection()):
+            self.lst.delete(i)
+            del self.items[i]
+        self._renumber()
+
+    def move(self, d):
+        sel = self.lst.curselection()
+        if len(sel) != 1:
+            return
+        i, j = sel[0], sel[0] + d
+        if 0 <= j < len(self.items):
+            self.items[i], self.items[j] = self.items[j], self.items[i]
+            t = self.lst.get(i)
+            self.lst.delete(i)
+            self.lst.insert(j, t)
+            self.lst.selection_set(j)
 
     def pick(self):
         c = colorchooser.askcolor(self.color.get())[1]
@@ -831,71 +939,101 @@ class VectorizeTab(ttk.Frame):
             self.color.set(c)
             self.cbtn.config(bg=c)
             self.color_mode.set("fixed")
-
-    def add(self):
-        for f in filedialog.askopenfilenames(title="Страницы тетради", filetypes=IMG_TYPES):
-            self.files.insert("end", f)
-        if self.files.size():
-            self.files.selection_clear(0, "end")
-            self.files.selection_set(self.files.size() - 1)
             self.preview()
 
-    def remove(self):
-        for i in reversed(self.files.curselection()):
-            self.files.delete(i)
+    def _load(self, item):
+        from .copier import _pdf_page
+        f, pi = item
+        return _pdf_page(f, pi, dpi=200) if pi is not None else load_pages(f)[0]
 
+    # ------------------------------------------------------------ просмотр
     def preview(self):
-        sel = self.files.curselection() or ((0,) if self.files.size() else ())
+        sel = self.lst.curselection()
         if not sel:
             return
-        self.app.busy()
-        try:
-            img = load_pages(self.files.get(sel[0]))[0]
-            k = 1600 / max(img.shape[:2])
-            if k < 1:
-                import cv2
-                img = cv2.resize(img, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
-            m = ink_mask(img, self.sens.get(), self.rm.get(), min_area=max(5, img.size // 900000))
-        finally:
-            self.app.busy(False)
-        rgb = np.full(img.shape, 255, np.uint8)
-        if self.color_mode.get() == "original":
-            rgb[m > 0] = img[m > 0][:, ::-1]
-        else:
-            c = self.color.get().lstrip("#")
-            rgb[m > 0] = (int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16))
-        im = Image.fromarray(rgb)
-        cw, ch = max(self.canvas.winfo_width(), 200), max(self.canvas.winfo_height(), 200)
-        im = fit_image(im, cw - 10, ch - 10)
-        self._tk = ImageTk.PhotoImage(im)
-        self.canvas.delete("all")
-        self.canvas.create_image(cw // 2, ch // 2, image=self._tk)
+        item, o = self.items[sel[0]], self.options(preview=True)
 
-    def run(self):
-        files = list(self.files.get(0, "end"))
-        if not files:
-            messagebox.showinfo("SVG", "Добавьте фото страниц.")
+        def work():
+            from .copier import copy_page
+            import cv2
+            img = self._load(item)
+            res = copy_page(img, o)
+            k = 1200 / max(img.shape[:2])
+            small = cv2.resize(img, None, fx=k, fy=k, interpolation=cv2.INTER_AREA) if k < 1 else img
+            return small, res
+
+        def done(r, err):
+            if err:
+                messagebox.showerror("Предпросмотр", str(err))
+                return
+            small, res = r
+            self._pair = (Image.fromarray(small[:, :, ::-1]), Image.fromarray(res.preview[:, :, ::-1]))
+            self.info.config(text=f"Страниц: {len(self.items)}\nЭта страница: {res.width_mm:.0f}×{res.height_mm:.0f} мм; "
+                                  + "; ".join(res.notes))
+            self._show()
+
+        self.app.run_async(work, done, "Готовлю предпросмотр…")
+
+    def _show(self):
+        if not self._pair:
             return
-        out = filedialog.askdirectory(title="Папка для SVG")
+        cw, ch = max(self.canvas.winfo_width(), 200), max(self.canvas.winfo_height(), 200)
+        a = fit_image(self._pair[0], cw // 2 - 12, ch - 10)
+        b = fit_image(self._pair[1], cw // 2 - 12, ch - 10)
+        self._tk = (ImageTk.PhotoImage(a), ImageTk.PhotoImage(b))
+        self.canvas.delete("all")
+        self.canvas.create_image(cw // 4, ch // 2, image=self._tk[0])
+        self.canvas.create_image(3 * cw // 4, ch // 2, image=self._tk[1])
+
+    # ------------------------------------------------------------ запуск
+    def run(self):
+        if not self.items:
+            messagebox.showinfo("Копия тетради", "Добавьте фото, сканы или PDF страниц.")
+            return
+        out = filedialog.askdirectory(title="Папка для SVG-страниц")
         if not out:
             return
-        self.app.busy()
-        n = 0
-        try:
-            for f in files:
-                base = os.path.splitext(os.path.basename(f))[0]
-                pages = load_pages(f)
-                for pi, img in enumerate(pages, 1):
-                    svg = vectorize_page(img, self.sens.get(), self.rm.get(), self.color_mode.get(),
-                                         self.color.get(), self.bg.get())
-                    name = base + (f"_{pi:03d}" if len(pages) > 1 else "") + ".svg"
-                    with open(os.path.join(out, name), "w", encoding="utf-8") as fh:
-                        fh.write(svg)
-                    n += 1
-        finally:
-            self.app.busy(False)
-        messagebox.showinfo("Готово", f"Создано SVG: {n}\n{out}")
-        open_folder(out)
+        o, items, make_pdf = self.options(), list(self.items), self.pdf.get()
+        self._prog = (0, len(items), "Начинаю…")
+        self._running = True
+
+        def work():
+            from .copier import copy_page
+            from PIL import Image as PImage
+            import cv2
+            pdf_pages = []
+            for k, item in enumerate(items, 1):
+                self._prog = (k - 1, len(items), f"Страница {k} из {len(items)}…")
+                res = copy_page(self._load(item), o)
+                with open(os.path.join(out, f"страница_{k:03d}.svg"), "w", encoding="utf-8") as fh:
+                    fh.write(res.svg)
+                if make_pdf:
+                    im = PImage.fromarray(cv2.cvtColor(res.preview, cv2.COLOR_BGR2RGB))
+                    pdf_pages.append((im, im.width / (res.width_mm / 25.4)))
+            if pdf_pages:
+                pdf_pages[0][0].save(os.path.join(out, "тетрадь_копия.pdf"), save_all=True,
+                                     append_images=[p for p, _ in pdf_pages[1:]], resolution=pdf_pages[0][1])
+            return len(items)
+
+        def tick():
+            if self._running:
+                i, n, t = self._prog
+                self.pbar.config(maximum=max(n, 1), value=i)
+                self.plabel.config(text=t)
+                self.after(200, tick)
+
+        def done(n, err):
+            self._running = False
+            if err:
+                self.plabel.config(text="")
+                messagebox.showerror("Копия тетради", str(err))
+                return
+            self.pbar.config(value=self.pbar["maximum"])
+            self.plabel.config(text=f"Готово: {n} стр. → {out}")
+            open_folder(out)
+
+        tick()
+        self.app.run_async(work, done, "Копирую тетрадь…")
 
 
 # =====================================================================

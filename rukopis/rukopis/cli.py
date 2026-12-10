@@ -1,6 +1,6 @@
 """Командная строка: python main.py <команда> ...
 
-  vectorize  фото тетради -> SVG
+  copy       тетрадь (фото/сканы/PDF, папка) -> SVG по чернилам, без распознавания
   template   создать листы шаблона
   import     загрузить заполненные листы шаблона
   render     текст/файл -> страницы тетради SVG
@@ -15,12 +15,18 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="rukopis", description="Тетрадь ↔ SVG вашим почерком")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    v = sub.add_parser("vectorize", help="фото/скан тетради -> SVG")
-    v.add_argument("images", nargs="+")
-    v.add_argument("-o", "--out", default=".")
+    v = sub.add_parser("copy", aliases=["vectorize"], help="тетрадь -> SVG по чернилам")
+    v.add_argument("inputs", nargs="+", help="фото, PDF или папки")
+    v.add_argument("-o", "--out", default="копия_тетради")
+    v.add_argument("--mode", default="exact", choices=["exact", "vector"],
+                   help="exact — точная копия чернил; vector — контуры")
     v.add_argument("--sens", type=float, default=0.5)
     v.add_argument("--keep-lines", action="store_true", help="не удалять клетку")
+    v.add_argument("--no-flatten", action="store_true", help="не выпрямлять лист")
     v.add_argument("--color", default=None, help="один цвет, напр. #1b2a80 (по умолчанию — как на фото)")
+    v.add_argument("--background", default="none", choices=["none", "white", "grid"])
+    v.add_argument("--cell", type=float, default=5.0, help="размер клетки, мм")
+    v.add_argument("--pdf", action="store_true", help="ещё общий PDF")
 
     t = sub.add_parser("template", help="создать шаблон для печати")
     t.add_argument("-p", "--profile", default="почерк")
@@ -48,20 +54,13 @@ def main(argv=None):
 
     a = ap.parse_args(argv)
 
-    if a.cmd == "vectorize":
-        from .imgproc import load_pages
-        from .vectorize import page_to_svg
-        os.makedirs(a.out, exist_ok=True)
-        for f in a.images:
-            base = os.path.splitext(os.path.basename(f))[0]
-            pages = load_pages(f)
-            for k, img in enumerate(pages, 1):
-                svg = page_to_svg(img, a.sens, not a.keep_lines,
-                                  "fixed" if a.color else "original", a.color or "#1b2a80")
-                name = base + (f"_{k:03d}" if len(pages) > 1 else "") + ".svg"
-                with open(os.path.join(a.out, name), "w", encoding="utf-8") as fh:
-                    fh.write(svg)
-                print("✔", name)
+    if a.cmd in ("copy", "vectorize"):
+        from .copier import copy_notebook, collect_files, CopyOptions
+        o = CopyOptions(flatten=not a.no_flatten, remove_lines=not a.keep_lines, sensitivity=a.sens,
+                        mode=a.mode, color_mode="fixed" if a.color else "original",
+                        fixed_color=a.color or "#1b2a80", background=a.background, cell_mm=a.cell)
+        copy_notebook(collect_files(a.inputs), a.out, o, make_pdf=a.pdf,
+                      progress=lambda i, n, t: print(t))
 
     elif a.cmd == "template":
         from .template import generate_template, CHARSETS, DEFAULT_SETS

@@ -287,8 +287,17 @@ def page_to_image(page: Page, px_per_mm: float = 6.0, draw_paper: bool | None = 
     ink = s.ink.lstrip("#")
     col = np.array([int(ink[4:6], 16), int(ink[2:4], 16), int(ink[0:2], 16)], np.float32)
     for it in page.items:
-        m = np.zeros((H, W), np.uint8)
-        fill_polys(m, it.polys, scale=px_per_mm)
+        # рисуем каждое слово только в его рамке — в десятки раз быстрее
+        allp = np.concatenate(it.polys) * px_per_mm
+        x0, y0 = np.floor(allp.min(0)).astype(int) - 2
+        x1, y1 = np.ceil(allp.max(0)).astype(int) + 2
+        x0, y0 = max(0, x0), max(0, y0)
+        x1, y1 = min(W, x1), min(H, y1)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        m = np.zeros((y1 - y0, x1 - x0), np.uint8)
+        fill_polys(m, it.polys, scale=px_per_mm, offset=(-x0, -y0))
         a = (m.astype(np.float32) / 255.0 * it.opacity)[..., None]
-        img = (img * (1 - a) + col * a).astype(np.uint8)
+        reg = img[y0:y1, x0:x1]
+        img[y0:y1, x0:x1] = (reg * (1 - a) + col * a).astype(np.uint8)
     return Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
